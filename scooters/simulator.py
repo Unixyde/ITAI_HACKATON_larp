@@ -95,6 +95,14 @@ class Simulation:
     def solution(self):
         routes = []
         for van in self.vans:
+            if van.driven:
+                # The van drove towards a stop that a replan gave away: record the trip honestly
+                # by ending it at the nearest station without moving any scooters.
+                roads = Roads(self.city, self.closed)
+                station = min(self.station_node, key=lambda s: roads.km(van.node, self.station_node[s]))
+                van.plan = [{"station": station, "change": 0,
+                             "path": roads.path(van.node, self.station_node[station])}]
+                self.advance(math.inf)
             if van.done:
                 routes.append({"truck_id": van.id, "stops": van.done})
         return {"routes": routes}
