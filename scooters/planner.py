@@ -2,7 +2,8 @@
 
 Decides which van visits which zones, in what order, and how many scooters it picks up or drops
 there. An ant builds a complete plan for the whole fleet step by step; short plans leave pheromone
-on the zone-to-zone moves they used, so later ants prefer them.
+on the zone-to-zone moves they used, so later ants prefer them. The best plan of every iteration
+is polished by a local search before it leaves pheromone.
 
 A plan is one route per van: a list of (place, change), where change > 0 is a pickup and
 change < 0 is a drop. Places are numbered: first the vans' current positions, then the zones
@@ -52,14 +53,14 @@ class Planner:
         best, best_cost = None, math.inf
         if warm_start:
             place_of = {station: len(self.vans) + i for i, station in enumerate(self.stations)}
-            best = [[(place_of[station], change) for station, change in warm_start[van.id]]
-                    for van in self.vans]
+            best = self.improve([[(place_of[station], change) for station, change in warm_start[van.id]]
+                                 for van in self.vans])
             best_cost = self.cost(best)
 
         for _ in range(self.iterations):
             attraction = [[pheromone[a][b] * nearness[a][b] for b in places] for a in places]
             plans = [self.build(attraction) for _ in range(self.ants)]
-            leader = min(plans, key=self.cost)
+            leader = self.improve(min(plans, key=self.cost))
             if self.cost(leader) < best_cost:
                 best, best_cost = leader, self.cost(leader)
             for row in pheromone:
@@ -122,3 +123,69 @@ class Planner:
 
     def cost(self, plan):
         return self.total([self.route_cost(van, route) for van, route in enumerate(plan)])
+
+    def loads_fit(self, van, route):
+        load = self.vans[van].load
+        for _, change in route:
+            load += change
+            if not 0 <= load <= self.vans[van].capacity:
+                return False
+        return True
+
+    # --------------------------------------------------------- local search
+
+    def improve(self, plan):
+        """Apply improving moves until none is left (first improvement)."""
+        plan = [tidy(route) for route in plan]
+        costs = [self.route_cost(van, route) for van, route in enumerate(plan)]
+        best = self.total(costs)
+        improved = True
+        while improved:
+            improved = False
+            for changes in self.neighbours(plan):
+                if not all(self.loads_fit(van, route) for van, route in changes.items()):
+                    continue
+                new_costs = costs[:]
+                for van, route in changes.items():
+                    new_costs[van] = self.route_cost(van, route)
+                if self.total(new_costs) < best - 1e-9:
+                    for van, route in changes.items():
+                        plan[van] = tidy(route)
+                    costs, best, improved = new_costs, self.total(new_costs), True
+                    break
+        return plan
+
+    def neighbours(self, plan):
+        """Candidate changes as {van: new route}."""
+        for van, route in enumerate(plan):
+            for i in range(len(route)):
+                for j in range(i + 1, len(route)):   # 2-opt: reverse a part of the route
+                    yield {van: route[:i] + route[i:j + 1][::-1] + route[j + 1:]}
+                rest = route[:i] + route[i + 1:]
+                for j in range(len(route)):          # move one stop to another position
+                    if j != i:
+                        yield {van: rest[:j] + [route[i]] + rest[j:]}
+        loads = [self.loads_along(van, route) for van, route in enumerate(plan)]
+        for a in range(len(plan)):
+            for b in range(a + 1, len(plan)):        # two vans swap the rest of their routes
+                for i, load_a in enumerate(loads[a]):
+                    for j, load_b in enumerate(loads[b]):
+                        if load_a == load_b:
+                            yield {a: plan[a][:i] + plan[b][j:], b: plan[b][:j] + plan[a][i:]}
+
+    def loads_along(self, van, route):
+        loads = [self.vans[van].load]
+        for _, change in route:
+            loads.append(loads[-1] + change)
+        return loads
+
+
+def tidy(route):
+    """Merge consecutive visits to the same place."""
+    merged = []
+    for place, change in route:
+        if merged and merged[-1][0] == place:
+            change += merged.pop()[1]
+        if change:
+            merged.append((place, change))
+    return merged
