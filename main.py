@@ -1,6 +1,7 @@
 """Smart rebalancing and routing of shared scooters.
 
   python main.py solve benchmarks/cases/hard_morning_s11.json     route sheet + solution file
+  python main.py demo  benchmarks/cases/hard_morning_s11.json     animated map, click a road to block it
   python main.py bench                                            whole benchmark against greedy
 """
 
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "benchmarks"))
 
 from benchmark import evaluate, greedy, read_json, write_json  # noqa: E402  (the shared evaluator)
+from scooters import demo  # noqa: E402
 from scooters.report import route_sheet  # noqa: E402
 from scooters.simulator import solve  # noqa: E402
 
@@ -42,7 +44,12 @@ def command_solve(args):
     out = args.out / case["id"]
     write_json(out.with_suffix(".solution.json"), solution)
     out.with_suffix(".routes.txt").write_text(route_sheet(case, result, log) + "\n", encoding="utf-8")
-    print(f"\nSaved {out}.solution.json and .routes.txt")
+    demo.write_page(out.with_suffix(".html"), demo.timeline(case, result, log))
+    print(f"\nSaved {out}.solution.json, .routes.txt and .html (animation)")
+
+
+def command_demo(args):
+    demo.serve(read_json(args.case), planner_options(args), args.port)
 
 
 def bench_one(job):
@@ -103,6 +110,11 @@ def main():
                      help="block one more road during the run, e.g. n001_n002@12.5")
     one.add_argument("--out", type=Path, default=ROOT / "results")
     one.set_defaults(run=command_solve)
+
+    live = commands.add_parser("demo", help="animated simulation in the browser with live road blocking")
+    live.add_argument("case", type=Path)
+    live.add_argument("--port", type=int, default=8000)
+    live.set_defaults(run=command_demo)
 
     suite = commands.add_parser("bench", help="run the benchmark and compare with greedy")
     suite.add_argument("--cases", type=Path, default=ROOT / "benchmarks" / "cases")

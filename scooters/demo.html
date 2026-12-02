@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scooter rebalancing simulation</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1f23; --muted: #6b7078; --line: #dcdad3;
+    --road: #c3c1b9; --closed: #d43d3d; --surplus: #2f6fde; --deficit: #e07b1a; --ok: #2f9e6a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #16181c; --panel: #1f2227; --ink: #e9e7e1; --muted: #9aa0a8; --line: #33373e;
+            --road: #4a4f58; --closed: #ff6b6b; --surplus: #6aa2ff; --deficit: #ffa24a; --ok: #58c994; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--ink);
+         display: grid; grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: auto 1fr auto; height: 100vh; }
+  header { grid-column: 1 / -1; display: flex; gap: 24px; align-items: baseline; flex-wrap: wrap;
+           padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 17px; margin: 0; }
+  .metric b { font-size: 17px; font-variant-numeric: tabular-nums; }
+  .metric span, .muted { color: var(--muted); }
+  canvas { width: 100%; height: 100%; display: block; }
+  #map { position: relative; min-height: 0; grid-column: 1; grid-row: 2; }
+  #tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line);
+         border-radius: 6px; padding: 4px 8px; font-size: 12px; display: none; white-space: nowrap; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 14px 16px; overflow: auto;
+          grid-column: 2; grid-row: 2 / 4; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
+  h2:first-child { margin-top: 0; }
+  .van { display: grid; grid-template-columns: 14px 34px 1fr auto; gap: 8px; align-items: center; padding: 3px 0;
+         font-variant-numeric: tabular-nums; }
+  .chip { width: 12px; height: 12px; border-radius: 3px; }
+  .log { padding: 4px 0 4px 10px; border-left: 3px solid var(--line); margin: 4px 0; color: var(--muted); }
+  .log.past { color: var(--ink); border-color: var(--ok); }
+  .log.past.replanned { border-color: var(--closed); }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 12px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+  footer { grid-column: 1; grid-row: 3; display: flex; gap: 12px; align-items: center; padding: 10px 20px; border-top: 1px solid var(--line); }
+  button, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line);
+                   border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+  input[type=range] { flex: 1; }
+  #clock { font-variant-numeric: tabular-nums; min-width: 130px; text-align: right; }
+  #message { color: var(--closed); min-height: 1.4em; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <div class="metric"><span>Distance</span> <b id="km"></b> <span id="kmTotal"></span></div>
+  <div class="metric"><span>Finish time</span> <b id="makespan"></b></div>
+  <div class="metric"><span>Scooters still misplaced</span> <b id="left"></b></div>
+</header>
+<div id="map"><canvas id="canvas"></canvas><div id="tip"></div></div>
+<aside>
+  <h2>Vans</h2><div id="vans"></div>
+  <h2>Planning log</h2><div id="log"></div>
+  <div id="message"></div>
+  <h2>Legend</h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--surplus)"></i>surplus (+n to take)</span>
+    <span><i class="dot" style="background:var(--deficit)"></i>deficit (−n to bring)</span>
+    <span><i class="dot" style="background:var(--ok)"></i>balanced</span>
+    <span><i class="dot" style="background:var(--closed)"></i>blocked road</span>
+  </div>
+  <p class="muted" id="hint"></p>
+</aside>
+<footer>
+  <button id="play">Pause</button>
+  <select id="speed" title="simulated minutes per second">
+    <option value="1">1 min/s</option><option value="3" selected>3 min/s</option>
+    <option value="10">10 min/s</option><option value="30">30 min/s</option>
+  </select>
+  <input id="scrub" type="range" min="0" step="0.01" value="0">
+  <span id="clock"></span>
+  <button id="reset" hidden>Remove my blocks</button>
+</footer>
+
+<script>
+let DATA = /*DATA*/null;
+const COLORS = ["#7c5cff", "#e0457b", "#12a3a3", "#b8860b", "#4d8f2f"];
+const $ = id => document.getElementById(id);
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+let now = 0, playing = true, end = 1, nodes, edges, roads, place;
+
+function load(data) {
+  DATA = data;
+  nodes = Object.fromEntries(DATA.nodes.map(n => [n.id, n]));
+  edges = Object.fromEntries(DATA.edges.map(e => [e.id, e]));
+  const pairs = {};                       // both directions of a road are drawn as one line
+  for (const e of DATA.edges) (pairs[[e.from, e.to].sort().join("|")] ??= []).push(e.id);
+  roads = Object.values(pairs).map(ids => ({ids, a: edges[ids[0]].from, b: edges[ids[0]].to}));
+  end = Math.max(DATA.makespan, ...DATA.closures.map(c => c.at), 1) * 1.03;
+  $("scrub").max = end;
+  $("title").textContent = `${DATA.id} · ${DATA.period} · deadline ${DATA.deadline} min`;
+  $("kmTotal").textContent = `of ${DATA.km.toFixed(2)} km`;
+  $("makespan").textContent = `${DATA.makespan.toFixed(1)} min`;
+  $("hint").textContent = DATA.live ? "Click any road to block it at the current minute. Vans replan at once."
+                                    : "Run “python main.py demo CASE” to block roads by clicking them.";
+  $("reset").hidden = !DATA.live;
+}
+
+function fit() {                          // map coordinates to canvas pixels
+  const box = $("map").getBoundingClientRect(), ratio = devicePixelRatio || 1;
+  canvas.width = box.width * ratio; canvas.height = box.height * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const xs = DATA.nodes.map(n => n.x), ys = DATA.nodes.map(n => n.y), pad = 50;
+  const x0 = Math.min(...xs), y0 = Math.min(...ys);
+  const scale = Math.min((box.width - 2 * pad) / (Math.max(...xs) - x0 || 1),
+                         (box.height - 2 * pad) / (Math.max(...ys) - y0 || 1));
+  const left = (box.width - (Math.max(...xs) - x0) * scale) / 2, top = (box.height - (Math.max(...ys) - y0) * scale) / 2;
+  place = id => ({x: left + (nodes[id].x - x0) * scale, y: top + (nodes[id].y - y0) * scale});
+}
+
+function vanAt(van, t) {                  // position, kilometres and load of a van at minute t
+  let at = place(van.start), km = 0, load = 0;
+  for (const leg of van.legs) {
+    const e = edges[leg.edge];
+    if (t < leg.depart) break;
+    const share = Math.min(1, (t - leg.depart) / (leg.arrive - leg.depart));
+    const a = place(e.from), b = place(e.to);
+    at = {x: a.x + (b.x - a.x) * share, y: a.y + (b.y - a.y) * share};
+    km += e.km * share;
+  }
+  for (const visit of van.visits) if (visit.at <= t) load = visit.load;
+  return {at, km, load, next: van.visits.find(v => v.at > t)};
+}
+
+function closedAt(t) {
+  return new Set(DATA.closures.filter(c => c.at <= t).flatMap(c => c.edges));
+}
+
+function draw() {
+  const css = getComputedStyle(document.documentElement), color = name => css.getPropertyValue(name).trim();
+  const box = $("map").getBoundingClientRect(), closed = closedAt(now);
+  ctx.clearRect(0, 0, box.width, box.height);
+  ctx.lineCap = "round";
+
+  for (const road of roads) {
+    const a = place(road.a), b = place(road.b), blocked = road.ids.some(id => closed.has(id));
+    ctx.strokeStyle = color(blocked ? "--closed" : "--road");
+    ctx.lineWidth = blocked ? 3 : 2;
+    ctx.setLineDash(blocked ? [3, 7] : []);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    if (blocked) text("✕", (a.x + b.x) / 2, (a.y + b.y) / 2, color("--closed"), 16);
+  }
+  ctx.setLineDash([]);
+
+  DATA.vans.forEach((van, i) => {         // the roads each van has driven so far
+    ctx.strokeStyle = COLORS[i % COLORS.length]; ctx.globalAlpha = 0.45; ctx.lineWidth = 5;
+    ctx.beginPath();
+    for (const leg of van.legs) {
+      if (now < leg.depart) break;
+      const e = edges[leg.edge], a = place(e.from), b = place(e.to);
+      const share = Math.min(1, (now - leg.depart) / (leg.arrive - leg.depart));
+      ctx.moveTo(a.x, a.y); ctx.lineTo(a.x + (b.x - a.x) * share, a.y + (b.y - a.y) * share);
+    }
+    ctx.stroke(); ctx.globalAlpha = 1;
+  });
+
+  const stationNodes = new Set(DATA.stations.map(s => s.node));
+  for (const n of DATA.nodes) if (!stationNodes.has(n.id)) {
+    const p = place(n.id);
+    ctx.fillStyle = color("--road"); ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 7); ctx.fill();
+  }
+  let misplaced = 0;
+  for (const s of DATA.stations) {
+    const extra = stockAt(s, now) - s.target, p = place(s.node);
+    misplaced += Math.max(0, -extra);
+    ctx.fillStyle = color(extra > 0 ? "--surplus" : extra < 0 ? "--deficit" : "--ok");
+    ctx.beginPath(); ctx.arc(p.x, p.y, extra ? 13 : 7, 0, 7); ctx.fill();
+    if (extra) text((extra > 0 ? "+" : "−") + Math.abs(extra), p.x, p.y, "#fff", 12);
+  }
+
+  let km = 0, rows = "";
+  DATA.vans.forEach((van, i) => {
+    const state = vanAt(van, now), c = COLORS[i % COLORS.length];
+    km += state.km;
+    ctx.fillStyle = c; ctx.strokeStyle = color("--panel"); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(state.at.x - 11, state.at.y - 26, 22, 18, 4); ctx.fill(); ctx.stroke();
+    text(state.load, state.at.x, state.at.y - 17, "#fff", 12);
+    const doing = state.next ? `→ ${state.next.station}` : van.visits.length ? "done" : "parked";
+    rows += `<div class="van"><i class="chip" style="background:${c}"></i><b>${van.id}</b>` +
+            `<span>load ${state.load} · ${doing}</span><span>${state.km.toFixed(1)} km</span></div>`;
+  });
+  $("vans").innerHTML = rows;
+  $("km").textContent = km.toFixed(2);
+  $("left").textContent = misplaced;
+  $("clock").textContent = `${now.toFixed(1)} / ${DATA.makespan.toFixed(1)} min`;
+  $("scrub").value = now;
+  $("log").innerHTML = DATA.log.map(entry =>
+    `<div class="log ${entry.at <= now ? "past" : ""} ${entry.replanned && entry.at ? "replanned" : ""}">` +
+    `<b>${entry.at.toFixed(1)} min</b> ${entry.note}${entry.replanned && entry.at ? " → replanned" : ""}</div>`).join("");
+}
+
+function stockAt(station, t) {
+  let stock = station.available;
+  for (const van of DATA.vans) for (const v of van.visits)
+    if (v.station === station.id && v.at <= t) stock += v.drop - v.pickup;
+  return stock;
+}
+
+function text(value, x, y, fill, size) {
+  ctx.font = `600 ${size}px system-ui, sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = fill; ctx.fillText(value, x, y);
+}
+
+function roadNear(x, y) {                 // the road within 8 px of the pointer, if any
+  let best = null, bestDistance = 8;
+  for (const road of roads) {
+    const a = place(road.a), b = place(road.b), dx = b.x - a.x, dy = b.y - a.y;
+    const share = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy)));
+    const distance = Math.hypot(x - a.x - share * dx, y - a.y - share * dy);
+    if (distance < bestDistance) { best = road; bestDistance = distance; }
+  }
+  return best;
+}
+
+async function post(path, body) {
+  playing = false;
+  $("message").textContent = "Replanning…";
+  const answer = await (await fetch(path, {method: "POST", body: JSON.stringify(body)})).json();
+  $("message").textContent = answer.error || "";
+  if (!answer.error) load(answer);
+  playing = true; $("play").textContent = "Pause";
+}
+
+canvas.addEventListener("click", event => {
+  const road = roadNear(event.offsetX, event.offsetY);
+  if (DATA.live && road && !road.ids.some(id => closedAt(now).has(id))) post("/block", {minute: now, edges: road.ids});
+});
+canvas.addEventListener("mousemove", event => {
+  const tip = $("tip"), x = event.offsetX, y = event.offsetY;
+  const station = DATA.stations.find(s => Math.hypot(place(s.node).x - x, place(s.node).y - y) < 13);
+  const road = station ? null : roadNear(x, y);
+  tip.style.display = station || road ? "block" : "none";
+  tip.style.left = x + 14 + "px"; tip.style.top = y + 14 + "px";
+  if (station) tip.textContent = `${station.id} at ${station.node}: ${stockAt(station, now)} scooters, target ${station.target}`;
+  else if (road) tip.textContent = `${road.a} – ${road.b}, ${edges[road.ids[0]].km} km` + (DATA.live ? " · click to block" : "");
+  canvas.style.cursor = DATA.live && road ? "pointer" : "default";
+});
+canvas.addEventListener("mouseleave", () => $("tip").style.display = "none");
+$("play").onclick = () => {
+  if (!playing && now >= end) now = 0;
+  playing = !playing; $("play").textContent = playing ? "Pause" : "Play";
+};
+$("scrub").oninput = event => { now = +event.target.value; };
+$("reset").onclick = () => post("/reset", {});
+addEventListener("resize", fit);
+
+let last = performance.now();
+function frame(time) {
+  if (playing) now = Math.min(end, now + (time - last) / 1000 * $("speed").value);
+  if (now >= end && playing) { playing = false; $("play").textContent = "Replay"; }
+  last = time;
+  draw();
+  requestAnimationFrame(frame);
+}
+load(DATA); fit(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
